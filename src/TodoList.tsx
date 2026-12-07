@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Todo, ToggleSection } from './types';
+import { Todo, ToggleSection, TodoListPrefs } from './types';
 import { TodoItem, DropPosition } from './TodoItem';
 import { TodoSection } from './TodoSection';
 import { useTouchDrag } from './useTouchDrag';
@@ -27,6 +27,11 @@ interface Props {
   onConvertTodoToToggle: (todoId: string) => void;
   onToggleCollapse: (todoId: string) => void;
   pushUndo: (action: UndoAction) => void;
+  // Which top-level lists are hidden / pinned. Saved to the user's account so it
+  // syncs across browsers and the home-screen app. null = never saved yet,
+  // undefined = still loading from the account.
+  listPrefs: TodoListPrefs | null | undefined;
+  onListPrefsChange: (prefs: TodoListPrefs) => void;
 }
 
 type DragType = 'todo' | 'section' | null;
@@ -77,12 +82,10 @@ export function TodoList({
   onConvertTodoToToggle,
   onToggleCollapse,
   pushUndo,
+  listPrefs,
+  onListPrefsChange,
 }: Props) {
   const [unsectionedHover, setUnsectionedHover] = useState(false);
-  const [visibleSectionCount, setVisibleSectionCount] = useState(() => {
-    const saved = localStorage.getItem('visibleSectionCount');
-    return saved ? parseInt(saved, 10) : 2;
-  });
   const [dragState, setDragState] = useState<DragState>({
     type: null,
     draggedId: null,
@@ -93,10 +96,84 @@ export function TodoList({
   });
   const dragRef = useRef<{ type: DragType; id: string; selectedIds?: Set<string> } | null>(null);
 
-  // Persist visibleSectionCount to localStorage
+  // Top-level lists in the order "Show more" reveals them: today, tomorrow,
+  // non-day lists (Later + custom, in their stored order), then other day
+  // lists newest first. Past day lists only count if they have to-dos.
+  const rankedListIds = useMemo(() => {
+    const now = new Date();
+    const tomorrow = new Date(now);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const currentYear = now.getFullYear();
+    const matchesDay = (name: string, d: Date) => {
+      const md = getSectionMonthDay(name);
+      return !!md && md.month === d.getMonth() + 1 && md.day === d.getDate();
+    };
+    const parseSectionDate = (section: ToggleSection) => {
+      const md = getSectionMonthDay(section.name);
+      if (!md) return 0;
+      const sectionDate = new Date(currentYear, md.month - 1, md.day);
+      if (sectionDate.getTime() > now.getTime() + 180 * 24 * 60 * 60 * 1000) {
+        sectionDate.setFullYear(currentYear - 1);
+      }
+      return sectionDate.getTime();
+    };
+
+    const topLevel = sections.filter((s) => !s.parentId);
+    const isLater = (s: ToggleSection) => s.name.toLowerCase() === 'later';
+    const today = topLevel.find((s) => matchesDay(s.name, now));
+    const tmrw = topLevel.find((s) => matchesDay(s.name, tomorrow));
+    const nonDay = topLevel.filter((s) => isLater(s) || !isDateSection(s.name));
+    const otherDays = topLevel
+      .filter((s) => !isLater(s) && isDateSection(s.name) && s !== today && s !== tmrw)
+      // Empty past lists are clutter, but an empty future list was just added on purpose.
+      .filter((s) => parseSectionDate(s) > now.getTime() || todos.some((t) => t.sectionId === s.id))
+      .sort((a, b) => parseSectionDate(b) - parseSectionDate(a));
+
+    return [today, tmrw, ...nonDay, ...otherDays]
+      .filter((s): s is ToggleSection => !!s)
+      .map((s) => s.id);
+  }, [sections, todos]);
+
+  // Until account prefs exist, fall back to what this browser showed under
+  // the old count-based setting (also used to seed the account prefs below).
+  const legacyHidden = useMemo(() => {
+    const legacy = parseInt(localStorage.getItem('visibleListCount') ?? '', 10);
+    return Number.isNaN(legacy) ? [] : rankedListIds.slice(legacy);
+  }, [rankedListIds]);
+  const hiddenIds = useMemo(() => new Set(listPrefs ? listPrefs.hidden : legacyHidden), [listPrefs, legacyHidden]);
+  const pinnedIds = useMemo(() => new Set(listPrefs?.pinned ?? []), [listPrefs]);
+  const isListShown = (id: string) => pinnedIds.has(id) || !hiddenIds.has(id);
+  const shownListIds = rankedListIds.filter(isListShown);
+
+  // Save prefs, dropping ids of lists that no longer exist
+  const saveListPrefs = (hidden: Iterable<string>, pinned: Iterable<string>) => {
+    const exists = new Set(sections.map((s) => s.id));
+    onListPrefsChange({
+      hidden: [...new Set(hidden)].filter((id) => exists.has(id)),
+      pinned: [...new Set(pinned)].filter((id) => exists.has(id)),
+    });
+  };
+
+  // First run (nothing saved to the account yet): seed the account prefs
+  // with what this browser was showing.
+  const migratedPrefsRef = useRef(false);
   useEffect(() => {
-    localStorage.setItem('visibleSectionCount', String(visibleSectionCount));
-  }, [visibleSectionCount]);
+    if (listPrefs !== null || migratedPrefsRef.current || rankedListIds.length === 0) return;
+    migratedPrefsRef.current = true;
+    saveListPrefs(legacyHidden, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listPrefs, rankedListIds]);
+
+  const hideList = (id: string) => {
+    saveListPrefs([...hiddenIds, id], [...pinnedIds].filter((p) => p !== id));
+  };
+  const togglePinList = (id: string) => {
+    if (pinnedIds.has(id)) {
+      saveListPrefs(hiddenIds, [...pinnedIds].filter((p) => p !== id));
+    } else {
+      saveListPrefs([...hiddenIds].filter((h) => h !== id), [...pinnedIds, id]);
+    }
+  };
 
   // Multi-select state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -136,15 +213,25 @@ export function TodoList({
     const anchorId = focusedTodoId || lastSelectedId;
 
     if (e.shiftKey && anchorId) {
-      // Shift+click: select range from anchor to clicked
-      const anchorIndex = todos.findIndex((t) => t.id === anchorId);
-      const currentIndex = todos.findIndex((t) => t.id === id);
+      // Shift+click: select range from anchor to clicked, in on-screen order
+      // (the todos array isn't in display order across lists).
+      const visibleIds = Array.from(document.querySelectorAll<HTMLElement>('.todo-item[data-drag-id]'))
+        .map((el) => el.dataset.dragId!)
+        .filter((tid, i, arr) => arr.indexOf(tid) === i);
+      const anchorIndex = visibleIds.indexOf(anchorId);
+      const currentIndex = visibleIds.indexOf(id);
       if (anchorIndex !== -1 && currentIndex !== -1) {
         const start = Math.min(anchorIndex, currentIndex);
         const end = Math.max(anchorIndex, currentIndex);
-        const rangeIds = todos.slice(start, end + 1).map((t) => t.id);
-        setSelectedIds(new Set(rangeIds));
+        setSelectedIds(new Set(visibleIds.slice(start, end + 1)));
+      } else {
+        setSelectedIds(new Set([id]));
+        setLastSelectedId(id);
       }
+    } else if (e.shiftKey) {
+      // No anchor yet: start the selection here
+      setSelectedIds(new Set([id]));
+      setLastSelectedId(id);
     } else if (e.metaKey || e.ctrlKey) {
       // Cmd/Ctrl+click: toggle selection
       const newSelected = new Set(selectedIds);
@@ -161,6 +248,22 @@ export function TodoList({
       setLastSelectedId(id);
     }
   }, [todos, selectedIds, lastSelectedId, focusedTodoId]);
+
+  // Plain click on a row makes it the anchor for the next shift+click
+  const handleSetSelectionAnchor = useCallback((id: string) => {
+    setLastSelectedId(id);
+  }, []);
+
+  // Turn a todo into a to-do or bullet. If it's part of the multi-selection,
+  // apply to every selected item (skipping toggles and blank spacer lines).
+  const handleSetTodoType = useCallback((id: string, isBullet: boolean) => {
+    const ids = selectedIds.has(id) ? selectedIds : new Set([id]);
+    for (const t of todos) {
+      if (!ids.has(t.id) || t.isToggle || !t.text.trim()) continue;
+      if (!!t.isBullet === isBullet) continue;
+      onEditTodo(t.id, t.text, isBullet);
+    }
+  }, [selectedIds, todos, onEditTodo]);
 
   // Keyboard shortcuts for selected todos
   useEffect(() => {
@@ -256,32 +359,6 @@ export function TodoList({
     },
   });
 
-  // TEMP DIAGNOSTIC: log raw drag events at the document level.
-  useEffect(() => {
-    const fmt = (el: EventTarget | null) => {
-      const node = el as HTMLElement;
-      if (!node || !node.closest) return String(el);
-      const sec = node.closest('.todo-section');
-      const hdr = node.closest('.section-header');
-      return `tag=${node.tagName} cls="${node.className}" inHeader=${!!hdr} inSection=${!!sec}`;
-    };
-    let lastOver = '';
-    const onOver = (e: DragEvent) => {
-      const s = fmt(e.target);
-      if (s !== lastOver) { lastOver = s; console.log('[doc dragover]', s, 'defaultPrevented=', e.defaultPrevented); }
-    };
-    const onDrop = (e: DragEvent) => console.log('[doc DROP]', fmt(e.target), 'defaultPrevented=', e.defaultPrevented);
-    const onEnd = () => console.log('[doc dragend]');
-    document.addEventListener('dragover', onOver);
-    document.addEventListener('drop', onDrop);
-    document.addEventListener('dragend', onEnd);
-    return () => {
-      document.removeEventListener('dragover', onOver);
-      document.removeEventListener('drop', onDrop);
-      document.removeEventListener('dragend', onEnd);
-    };
-  }, []);
-
   // Compute next available day section (today through next 7 days). Check by
   // the date token so renamed day sections still count as "already exists".
   const dayNames = ['Sun', 'Mon', 'Tues', 'Wed', 'Thurs', 'Fri', 'Sat'];
@@ -304,10 +381,6 @@ export function TodoList({
 
   const handleAddNextDay = () => {
     if (nextDaySection) {
-      // Increase visible count to keep existing sections visible
-      // The new section will take a "guaranteed" slot (today/tomorrow),
-      // so we need one more slot to maintain the same number of visible past sections
-      setVisibleSectionCount((c) => c + 1);
       onAddSection(nextDaySection);
     }
   };
@@ -512,7 +585,6 @@ export function TodoList({
     e.dataTransfer.effectAllowed = 'move';
     // Some browsers won't initiate a drag unless data is set.
     e.dataTransfer.setData('text/plain', id);
-    console.log('[section drag] start', id);
   };
 
   const handleSectionDragOver = (e: React.DragEvent, targetId: string) => {
@@ -525,27 +597,26 @@ export function TodoList({
       return;
     }
 
-    const rect = e.currentTarget.getBoundingClientRect();
-    const midY = rect.top + rect.height / 2;
-    const position: DropPosition = e.clientY < midY ? 'above' : 'below';
+    // Land on the far side of whatever list the cursor is over: above it when
+    // dragging up, below it when dragging down. (Using the list's midpoint
+    // meant dragging up did nothing until you were halfway up a long list.)
+    const draggedIndex = sections.findIndex((s) => s.id === dragRef.current!.id);
+    const targetIndex = sections.findIndex((s) => s.id === targetId);
+    const position: DropPosition = draggedIndex > targetIndex ? 'above' : 'below';
 
-    setDragState((s) => ({ ...s, targetId, targetType: 'section', position }));
+    setDragState((s) => (
+      s.targetId === targetId && s.targetType === 'section' && s.position === position
+        ? s
+        : { ...s, targetId, targetType: 'section', position }
+    ));
   };
 
   const handleSectionDrop = (e: React.DragEvent, targetId: string) => {
     e.preventDefault();
-    console.log('[section drag] drop on', targetId, 'dragRef=', dragRef.current, 'pos=', dragState.position);
     if (!dragRef.current || dragRef.current.type !== 'section') return;
     if (dragRef.current.id === targetId) return;
 
-    // Reorder against the order the user actually sees (Later pinned first),
-    // not the raw array — otherwise "below Later" maps to Later's array slot
-    // (which may be at the bottom) instead of the top of the list.
-    const newSections = [...sections].sort((a, b) => {
-      if (a.name.toLowerCase() === 'later') return -1;
-      if (b.name.toLowerCase() === 'later') return 1;
-      return 0;
-    });
+    const newSections = [...sections];
 
     const draggedIndex = newSections.findIndex((s) => s.id === dragRef.current!.id);
     const targetIndex = newSections.findIndex((s) => s.id === targetId);
@@ -843,86 +914,24 @@ export function TodoList({
             onConvertToToggle={onConvertTodoToToggle}
             onToggleCollapse={onToggleCollapse}
             onClearSelection={handleClearSelection}
+            onSetSelectionAnchor={handleSetSelectionAnchor}
+            selectionCount={selectedIds.has(todo.id) ? selectedIds.size : 0}
+            onSetType={handleSetTodoType}
           />
         ))}
       </div>
 
       {(() => {
-        // Show today's and tomorrow's sections (if exist) + recent sections with todos up to visibleSectionCount
-        const now = new Date();
-        const currentYear = now.getFullYear();
-        const tomorrow = new Date(now);
-        tomorrow.setDate(tomorrow.getDate() + 1);
-
-        // Helper to parse section date
-        const parseSectionDate = (section: ToggleSection) => {
-          const md = getSectionMonthDay(section.name);
-          if (!md) return null;
-          const sectionDate = new Date(currentYear, md.month - 1, md.day);
-          if (sectionDate.getTime() > now.getTime() + 180 * 24 * 60 * 60 * 1000) {
-            sectionDate.setFullYear(currentYear - 1);
-          }
-          return sectionDate.getTime();
-        };
-
-        const matchesDay = (name: string, d: Date) => {
-          const md = getSectionMonthDay(name);
-          return !!md && md.month === d.getMonth() + 1 && md.day === d.getDate();
-        };
-
-        // Find today's section (even if empty)
-        const todaySection = sections.find((s) => matchesDay(s.name, now));
-
-        // Find tomorrow's section (even if empty)
-        const tomorrowSection = sections.find((s) => matchesDay(s.name, tomorrow));
-
-        // Get date sections with todos (excluding today/tomorrow since we handle them separately)
-        const dateSectionsWithTodos = sections
-          .filter((section) => {
-            if (section.parentId) return false; // Exclude child sections
-            if (section.name.toLowerCase() === 'later') return false;
-            if (!isDateSection(section.name)) return false;
-            if (todaySection && section.id === todaySection.id) return false;
-            if (tomorrowSection && section.id === tomorrowSection.id) return false;
-            const sectionTodos = todos.filter((t) => t.sectionId === section.id);
-            return sectionTodos.length > 0;
-          })
-          .map((section) => ({ section, date: parseSectionDate(section) || 0 }))
-          .sort((a, b) => b.date - a.date);
-
-        // Build the list: today + tomorrow (if exist) + fill up to visibleSectionCount with recent sections
-        const recentIds = new Set<string>();
-        if (todaySection) {
-          recentIds.add(todaySection.id);
-        }
-        if (tomorrowSection) {
-          recentIds.add(tomorrowSection.id);
-        }
-        // Add recent sections with todos until we reach visibleSectionCount
-        for (const { section } of dateSectionsWithTodos) {
-          if (recentIds.size >= visibleSectionCount) break;
-          recentIds.add(section.id);
-        }
-
-        const filtered = sections.filter((section) => {
-          // Only show top-level sections (child sections render inside their parents)
-          if (section.parentId) return false;
-          if (section.name.toLowerCase() === 'later') return true;
-          // Custom (non-date) lists are always shown, regardless of visible count.
-          if (!isDateSection(section.name)) return true;
-          return recentIds.has(section.id);
-        });
-        // Later pinned first; everything else keeps its stored order so custom
-        // lists can be dragged to any position among the date sections.
-        return filtered.sort((a, b) => {
-          if (a.name.toLowerCase() === 'later') return -1;
-          if (b.name.toLowerCase() === 'later') return 1;
-          return 0; // stable: preserves the order-field ordering
-        });
+        // Stored order, so every list (Later included) can be dragged anywhere
+        const shownIds = new Set(shownListIds);
+        return sections.filter((section) => shownIds.has(section.id));
       })().map((section) => (
         <TodoSection
           key={section.id}
           section={section}
+          isPinned={pinnedIds.has(section.id)}
+          onHideList={() => hideList(section.id)}
+          onTogglePinList={() => togglePinList(section.id)}
           todos={todos.filter((t) => t.sectionId === section.id)}
           allSections={sections}
           allTodos={todos}
@@ -957,49 +966,42 @@ export function TodoList({
           onTodoTouchEnd={touchDrag.handleTouchEnd}
           dragSelectedCount={dragRef.current?.selectedIds?.size || 1}
           onConvertTodoToToggle={onConvertTodoToToggle}
+          onSetSelectionAnchor={handleSetSelectionAnchor}
+          onSetTodoType={handleSetTodoType}
           onToggleCollapse={onToggleCollapse}
           onClearSelection={handleClearSelection}
         />
       ))}
 
       {(() => {
-        // Count total date sections with todos (or today's section)
-        const now = new Date();
-        const todaySection = sections.find((s) => {
-          const md = getSectionMonthDay(s.name);
-          return !!md && md.month === now.getMonth() + 1 && md.day === now.getDate();
-        });
-
-        const dateSectionsWithTodos = sections.filter((s) => {
-          if (s.parentId) return false; // Exclude child sections
-          if (!isDateSection(s.name) || s.name.toLowerCase() === 'later') return false;
-          if (todaySection && s.id === todaySection.id) return true; // Always count today
-          const sectionTodos = todos.filter((t) => t.sectionId === s.id);
-          return sectionTodos.length > 0;
-        });
-
-        const totalCount = dateSectionsWithTodos.length;
-        const hasMore = totalCount > visibleSectionCount;
-        const canShowLess = visibleSectionCount > 2;
-
-        if (!hasMore && !canShowLess) return null;
+        const hiddenRanked = rankedListIds.filter((id) => !isListShown(id));
+        const hideable = shownListIds.filter((id) => !pinnedIds.has(id));
+        if (hiddenRanked.length === 0 && hideable.length === 0) return null;
 
         return (
           <div className="todo-expand-buttons">
-            {hasMore && (
+            {hiddenRanked.length > 0 && (
               <button
                 className="todo-expand-btn"
-                onClick={() => setVisibleSectionCount((c) => c + 2)}
+                onClick={() => saveListPrefs([...hiddenIds].filter((id) => id !== hiddenRanked[0]), pinnedIds)}
               >
-                Show more
+                {shownListIds.length === 0 ? 'Show lists' : 'Show more'} ({hiddenRanked.length} hidden)
               </button>
             )}
-            {canShowLess && (
+            {hideable.length > 0 && (
               <button
                 className="todo-expand-btn"
-                onClick={() => setVisibleSectionCount(2)}
+                onClick={() => saveListPrefs([...hiddenIds, hideable[hideable.length - 1]], pinnedIds)}
               >
                 Show less
+              </button>
+            )}
+            {hideable.length > 1 && (
+              <button
+                className="todo-expand-btn"
+                onClick={() => saveListPrefs([...hiddenIds, ...hideable], pinnedIds)}
+              >
+                Hide all
               </button>
             )}
           </div>

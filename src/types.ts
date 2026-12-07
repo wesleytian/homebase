@@ -62,6 +62,28 @@ export interface Goal {
   subtasks: GoalSubtask[];
   order: number;
   createdAt: number;
+  quarter?: string | null; // quarterly goals only, e.g. "2026-Q1"
+}
+
+// Per-account visibility of top-level to-do lists (stored in user_settings)
+export interface TodoListPrefs {
+  hidden: string[]; // section ids
+  pinned: string[]; // section ids that are always shown
+}
+
+// Quarter key like "2026-Q4" for the given date (default: now)
+export function quarterKey(date: Date = new Date()): string {
+  return `${date.getFullYear()}-Q${Math.floor(date.getMonth() / 3) + 1}`;
+}
+
+// Quarter a goal belongs to; goals saved before the column existed fall back to creation date
+export function goalQuarter(goal: Goal): string {
+  return goal.quarter || quarterKey(new Date(goal.createdAt));
+}
+
+// "2026-Q1" -> "2026 Q1"
+export function formatQuarter(key: string): string {
+  return key.replace('-', ' ');
 }
 
 export interface JournalEntry {
@@ -166,6 +188,7 @@ export interface Hobby {
 export interface AppSettings {
   autoSortCompletedTodos: boolean;
   confettiEnabled: boolean;
+  showStreaks: boolean;
   fontSize: 'small' | 'medium' | 'large';
   anthropicApiKey: string;
   mapboxToken: string;
@@ -260,6 +283,7 @@ export const COUNTRIES = [
 export const DEFAULT_SETTINGS: AppSettings = {
   autoSortCompletedTodos: false,
   confettiEnabled: true,
+  showStreaks: true,
   fontSize: 'medium',
   anthropicApiKey: '',
   mapboxToken: '',

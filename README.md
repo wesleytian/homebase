@@ -32,10 +32,12 @@ One place for your goals, habits, to-dos, and reflections.
 ## Features
 
 - **To-dos** grouped into dated lists, with nesting, bullets, toggles, drag to reorder, and undo
-- **Routines** with weekly targets, daily check-offs, and streaks
-- **Goals** for the quarter, the year, and life, with subtasks
+- **Multi-select** to-dos with shift-click, then turn them all into to-dos or bullets at once
+- **Hide or pin lists**, and drag whole lists to reorder them. The choice is saved to your account, so it follows you across browsers and the home-screen app
+- **Routines** with weekly targets, daily check-offs, and streaks (streak badges can be turned off in Settings)
+- **Goals** for the quarter, the year, and life, with subtasks. Each quarter starts fresh and older goals move under "Past quarters"
 - **Gratitude journal** with morning and evening prompts
-- **Monthly reflections** that rate each area of life and keep notes
+- **Monthly reflections** that rate each area of life and keep notes. A month opens for reflection in its last 7 days
 - **Friends** sorted into tiers, with last-contact tracking
 - **Health** page for quick facts, supplements, a medkit list, and recurring tests by month
 - **Reading notes** and a "cookie jar" of past wins
@@ -58,7 +60,7 @@ You need Node 18+, Yarn, and your own Supabase project.
 
 2. **Set up Supabase**
 
-   Create a new project at [supabase.com](https://supabase.com). In its SQL editor, paste and run `supabase/schema.sql`. That one file creates every table, column, index, row-level security policy, and function the app uses. It's safe to run again.
+   Create a new project at [supabase.com](https://supabase.com). In its SQL editor, paste and run `supabase/schema.sql`. That one file creates every table, column, index, row-level security policy, and function the app uses. It's safe to run again, so run it again after pulling updates to pick up new columns.
 
    Then turn on the Google provider under Authentication → Providers and add your local and deployed URLs to the redirect allow list.
 
@@ -80,6 +82,10 @@ You need Node 18+, Yarn, and your own Supabase project.
    ```
 
    `yarn build` makes a production build in `dist/`.
+
+## Opening it in every new window (optional)
+
+`run.sh` serves the built app from `dist/` at `http://localhost:5173` (edit the Python path in it for your machine, and run `yarn build` after code changes). `chrome-newtab/` is a small Chrome extension that opens that address in every new window while leaving new tabs alone. Load it at `chrome://extensions` with Developer mode on, using "Load unpacked".
 
 ## Sample mode
 

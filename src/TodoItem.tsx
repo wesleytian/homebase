@@ -34,6 +34,9 @@ interface Props {
   onConvertToToggle?: (id: string) => void;
   onToggleCollapse?: (id: string) => void;
   onClearSelection?: () => void;
+  onSetSelectionAnchor?: (id: string) => void;
+  selectionCount?: number; // size of the multi-selection if this item is in it, else 0
+  onSetType?: (id: string, isBullet: boolean) => void;
 }
 
 export function TodoItem({
@@ -66,6 +69,9 @@ export function TodoItem({
   onConvertToToggle,
   onToggleCollapse,
   onClearSelection,
+  onSetSelectionAnchor,
+  selectionCount = 0,
+  onSetType,
 }: Props) {
   const [localText, setLocalText] = useState(todo.text);
   const [showConfetti, setShowConfetti] = useState<{ x: number; y: number } | null>(null);
@@ -467,14 +473,22 @@ export function TodoItem({
       onDragOver={(e) => onDragOver(e, todo.id)}
       onDragLeave={onDragLeave}
       onDrop={(e) => onDrop(e, todo.id)}
+      onMouseDown={(e) => {
+        // Modifier-click selects. Stop the mousedown from focusing this row's text
+        // (which would move the shift-click anchor here) or extending a text selection.
+        if ((e.shiftKey || e.metaKey || e.ctrlKey) && onSelect) {
+          e.preventDefault();
+        }
+      }}
       onClick={(e) => {
         // Handle selection based on modifier keys
         if ((e.shiftKey || e.metaKey || e.ctrlKey) && onSelect) {
           e.preventDefault();
           onSelect(todo.id, e);
         } else {
-          // Regular click clears multi-selection
+          // Regular click clears multi-selection and becomes the shift-click anchor
           onClearSelection?.();
+          onSetSelectionAnchor?.(todo.id);
         }
         // Click on empty line to focus it
         if (isEmptyLine) {
@@ -495,18 +509,44 @@ export function TodoItem({
               setShowActionMenu(!showActionMenu);
             }}
           >⋮⋮</span>
-          {showActionMenu && onConvertToToggle && todo.text.trim() && !todo.isToggle && (
+          {showActionMenu && (
             <div className="todo-action-menu" ref={actionMenuRef}>
-              <button
-                className="todo-action-menu-item"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onConvertToToggle(todo.id);
-                  setShowActionMenu(false);
-                }}
-              >
-                Convert to toggle
-              </button>
+              {onSetType && (
+                <>
+                  <button
+                    className="todo-action-menu-item"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSetType(todo.id, false);
+                      setShowActionMenu(false);
+                    }}
+                  >
+                    {selectionCount > 1 ? `Turn ${selectionCount} into to-dos` : 'Turn into to-do'}
+                  </button>
+                  <button
+                    className="todo-action-menu-item"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSetType(todo.id, true);
+                      setShowActionMenu(false);
+                    }}
+                  >
+                    {selectionCount > 1 ? `Turn ${selectionCount} into bullets` : 'Turn into bullet'}
+                  </button>
+                </>
+              )}
+              {onConvertToToggle && selectionCount <= 1 && todo.text.trim() && !todo.isToggle && (
+                <button
+                  className="todo-action-menu-item"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onConvertToToggle(todo.id);
+                    setShowActionMenu(false);
+                  }}
+                >
+                  Convert to toggle
+                </button>
+              )}
             </div>
           )}
           {todo.isToggle ? (

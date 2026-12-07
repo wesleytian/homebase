@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Homebase New Window",
+  "version": "1.1",
+  "description": "Opens Homebase (localhost:5173) in every new window. New tabs are left alone.",
+  "permissions": ["tabs"],
+  "background": { "service_worker": "background.js" }
+}

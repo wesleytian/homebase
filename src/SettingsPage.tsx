@@ -1043,6 +1043,21 @@ export function SettingsPage({ settings, onSettingsChange, onSortCompletedToBott
             <span className="toggle-slider"></span>
           </label>
 
+          <label className="settings-toggle">
+            <span className="settings-label">
+              <span className="settings-title">Show streaks</span>
+              <span className="settings-description">
+                Show the 🔥 weekly streak count on each routine
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.showStreaks !== false}
+              onChange={(e) => onSettingsChange({ ...settings, showStreaks: e.target.checked })}
+            />
+            <span className="toggle-slider"></span>
+          </label>
+
           <div className="settings-input-group" style={{ marginTop: '16px' }}>
             <label className="settings-input-label">
               <span className="settings-title">Calculate streaks from history</span>

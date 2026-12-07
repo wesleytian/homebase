@@ -248,11 +248,13 @@ export function MonthlyReflectionModal({ reflection, allReflections, month, onSa
 
   const now = new Date();
   const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  // Reflections are for completed months only; the current month is locked until it ends.
-  const maxMonth = getPrevMonth(currentMonth);
+  // Reflections are for completed months, but the current month opens up in its final 7 days.
+  const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  const nearMonthEnd = now.getDate() > daysInMonth - 7;
+  const maxMonth = nearMonthEnd ? currentMonth : getPrevMonth(currentMonth);
   const canGoNext = month < maxMonth;
   const canGoPrev = month > '2026-01';
-  const isLocked = month >= currentMonth;
+  const isLocked = month > maxMonth;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {

@@ -96,6 +96,12 @@ interface Props {
   onConvertTodoToToggle?: (todoId: string) => void;
   onToggleCollapse?: (todoId: string) => void;
   onClearSelection?: () => void;
+  onSetSelectionAnchor?: (id: string) => void;
+  onSetTodoType?: (id: string, isBullet: boolean) => void;
+  // Top-level lists only
+  isPinned?: boolean;
+  onHideList?: () => void;
+  onTogglePinList?: () => void;
   depth?: number;
 }
 
@@ -137,6 +143,11 @@ export function TodoSection({
   onConvertTodoToToggle,
   onToggleCollapse,
   onClearSelection,
+  onSetSelectionAnchor,
+  onSetTodoType,
+  isPinned = false,
+  onHideList,
+  onTogglePinList,
   depth = 0,
 }: Props) {
   const addInputRef = useRef<HTMLInputElement>(null);
@@ -297,12 +308,15 @@ export function TodoSection({
             onSectionDrop(e, section.id);
           }
         }}
-        onClick={() => {
+        onClick={(e) => {
           if (wasDraggingRef.current) {
             wasDraggingRef.current = false;
             return;
           }
-          onToggleSection(section.id);
+          // Only the triangle collapses/expands; the title is for renaming
+          if ((e.target as HTMLElement).closest('.section-arrow')) {
+            onToggleSection(section.id);
+          }
         }}
       >
         <span className="section-drag-handle">⋮⋮</span>
@@ -346,6 +360,30 @@ export function TodoSection({
             }}
           >
             → today
+          </button>
+        )}
+        {onTogglePinList && (
+          <button
+            className={`section-pin ${isPinned ? 'pinned' : ''}`}
+            data-tooltip={isPinned ? 'Unpin (can be hidden again)' : 'Pin: always show this list'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTogglePinList();
+            }}
+          >
+            📌
+          </button>
+        )}
+        {onHideList && !isPinned && (
+          <button
+            className="section-hide"
+            data-tooltip="Hide this list"
+            onClick={(e) => {
+              e.stopPropagation();
+              onHideList();
+            }}
+          >
+            Hide
           </button>
         )}
         <button
@@ -425,14 +463,18 @@ export function TodoSection({
               onConvertToToggle={onConvertTodoToToggle}
               onToggleCollapse={onToggleCollapse}
               onClearSelection={onClearSelection}
+              onSetSelectionAnchor={onSetSelectionAnchor}
+              selectionCount={selectedIds?.has(todo.id) ? selectedIds.size : 0}
+              onSetType={onSetTodoType}
             />
           ))}
           <div
             className={`section-drop-zone ${todoHovering ? 'active' : ''}`}
             onDragOver={(e) => {
               e.preventDefault();
-              e.stopPropagation();
+              // Only claim to-do drags; a dragged list falls through to the list handlers.
               if (dragState.type === 'todo') {
+                e.stopPropagation();
                 e.dataTransfer.dropEffect = 'move';
                 setTodoHovering(true);
               }
@@ -440,9 +482,9 @@ export function TodoSection({
             onDragLeave={() => setTodoHovering(false)}
             onDrop={(e) => {
               e.preventDefault();
-              e.stopPropagation();
               setTodoHovering(false);
               if (dragState.type === 'todo') {
+                e.stopPropagation();
                 onDropAtEndOfSection(e, section.id);
               }
             }}
@@ -505,6 +547,8 @@ export function TodoSection({
               onConvertTodoToToggle={onConvertTodoToToggle}
               onToggleCollapse={onToggleCollapse}
               onClearSelection={onClearSelection}
+              onSetSelectionAnchor={onSetSelectionAnchor}
+              onSetTodoType={onSetTodoType}
               depth={depth + 1}
             />
           ))}

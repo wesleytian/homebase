@@ -1,5 +1,5 @@
 import { supabase } from './supabase';
-import { Routine, Completion, Todo, ToggleSection, Goal, JournalEntry, MonthlyReflection, ReadingNote, Friend, FriendConnection, HealthItem, HealthSection } from './types';
+import { Routine, Completion, Todo, ToggleSection, Goal, JournalEntry, MonthlyReflection, ReadingNote, Friend, FriendConnection, HealthItem, HealthSection, quarterKey } from './types';
 
 // Current user ID - set by AuthContext on login
 let currentUserId: string | null = null;
@@ -65,14 +65,50 @@ export async function getAllRoutines(): Promise<Routine[]> {
   if (error) throw error;
   return (data || []).map((r) => {
     const routine = toCamel<Routine>(r);
+    const lastStreakWeek = routine.lastStreakWeek ?? null;
+    const streakGraceUsed = routine.streakGraceUsed ?? false;
+    const storedStreak = routine.currentStreak ?? 0;
     return {
       ...routine,
-      currentStreak: routine.currentStreak ?? 0,
+      // The stored streak is only written when a week's target is hit, so it
+      // never decays on its own. Expire it here if too many weeks were missed.
+      currentStreak: isStreakAlive(lastStreakWeek, streakGraceUsed) ? storedStreak : 0,
       longestStreak: routine.longestStreak ?? 0,
-      lastStreakWeek: routine.lastStreakWeek ?? null,
-      streakGraceUsed: routine.streakGraceUsed ?? false,
+      lastStreakWeek,
+      streakGraceUsed,
     };
   });
+}
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Whole weeks between two week-start timestamps. Rounded so DST shifts
+// (23h/25h days) don't break equality checks.
+export function weeksBetween(fromWeekStart: number, toWeekStart: number): number {
+  return Math.round((toWeekStart - fromWeekStart) / WEEK_MS);
+}
+
+// A weekly streak survives if the target was hit this week or last week, or
+// two weeks ago when the one-week grace hasn't been spent yet.
+export function isStreakAlive(lastStreakWeek: number | null, graceUsed: boolean, currentWeekStart: number = getWeekStart()): boolean {
+  if (lastStreakWeek == null) return false;
+  const gap = weeksBetween(lastStreakWeek, currentWeekStart);
+  if (gap <= 1) return true;
+  return gap === 2 && !graceUsed;
+}
+
+// The streak is alive but this week's target isn't met yet.
+export function isStreakAtRisk(
+  routine: Pick<Routine, 'currentStreak' | 'lastStreakWeek' | 'frequencyPerWeek'>,
+  completedThisWeek: number,
+  currentWeekStart: number = getWeekStart(),
+): boolean {
+  return (
+    routine.currentStreak > 0 &&
+    routine.lastStreakWeek !== null &&
+    weeksBetween(routine.lastStreakWeek, currentWeekStart) >= 1 &&
+    completedThisWeek < routine.frequencyPerWeek
+  );
 }
 
 export async function addRoutine(routine: Omit<Routine, 'id' | 'order' | 'createdAt' | 'currentStreak' | 'longestStreak' | 'lastStreakWeek' | 'streakGraceUsed'>): Promise<Routine> {
@@ -220,7 +256,9 @@ export async function backfillStreaks(): Promise<void> {
 
     const target = routine.frequencyPerWeek;
     const currentWeekStart = getWeekStart();
-    const prevWeekStart = currentWeekStart - 7 * 24 * 60 * 60 * 1000;
+    // Step back one calendar week (DST-safe: re-snap to that week's Monday).
+    const weekBefore = (ws: number) => getWeekStart(new Date(ws - 3 * 24 * 60 * 60 * 1000));
+    const prevWeekStart = weekBefore(currentWeekStart);
 
     let currentStreak = 0;
     let lastStreakWeek: number | null = null;
@@ -231,7 +269,7 @@ export async function backfillStreaks(): Promise<void> {
     if (currentWeekCount >= target) {
       currentStreak = 1;
       lastStreakWeek = currentWeekStart;
-      checkWeek = currentWeekStart - 7 * 24 * 60 * 60 * 1000;
+      checkWeek = prevWeekStart;
     } else {
       checkWeek = prevWeekStart;
     }
@@ -247,7 +285,7 @@ export async function backfillStreaks(): Promise<void> {
       } else {
         break;
       }
-      checkWeek -= 7 * 24 * 60 * 60 * 1000;
+      checkWeek = weekBefore(checkWeek);
     }
 
     let longestStreak = currentStreak;
@@ -257,8 +295,8 @@ export async function backfillStreaks(): Promise<void> {
     for (let i = 0; i < ascWeeks.length; i++) {
       const count = countByWeek.get(ascWeeks[i]) || 0;
       const prevWeek = i > 0 ? ascWeeks[i - 1] : null;
-      const isConsecutive = prevWeek !== null && (ascWeeks[i] - prevWeek === 7 * 24 * 60 * 60 * 1000);
-      const isGapOfTwo = prevWeek !== null && (ascWeeks[i] - prevWeek === 14 * 24 * 60 * 60 * 1000);
+      const isConsecutive = prevWeek !== null && weeksBetween(prevWeek, ascWeeks[i]) === 1;
+      const isGapOfTwo = prevWeek !== null && weeksBetween(prevWeek, ascWeeks[i]) === 2;
 
       if (count >= target) {
         if (isConsecutive || (isGapOfTwo && !tempGrace && tempStreak > 0)) {
@@ -465,20 +503,30 @@ export async function reorderTodos(todos: Todo[]): Promise<void> {
   // applied). Attempt every row without aborting on the first failure, then
   // fail loudly if any didn't stick — never silently leave a partial write.
   if (lastError?.code === 'PGRST202') {
-    const results = await Promise.allSettled(
-      items.map((it) =>
-        supabase
-          .from('todos')
-          .update({ order: it.order, section_id: it.section_id })
-          .eq('id', it.id)
-          .then(({ error }) => {
-            if (error) throw error;
-          })
-      )
-    );
-    const failed = results.filter((r) => r.status === 'rejected').length;
-    if (failed === 0) return;
-    throw new Error(`reorderTodos fallback: ${failed}/${items.length} row updates failed`);
+    // Firing hundreds of requests at once gets some dropped by the browser /
+    // API rate limits, so run in small batches and retry failures.
+    const updateRow = async (it: (typeof items)[number]) => {
+      const { error } = await supabase
+        .from('todos')
+        .update({ order: it.order, section_id: it.section_id })
+        .eq('id', it.id);
+      if (error) throw error;
+    };
+    let pending = items;
+    for (let attempt = 0; attempt < 3 && pending.length > 0; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 500 * attempt));
+      const failedItems: typeof items = [];
+      for (let i = 0; i < pending.length; i += 20) {
+        const batch = pending.slice(i, i + 20);
+        const results = await Promise.allSettled(batch.map(updateRow));
+        results.forEach((r, j) => {
+          if (r.status === 'rejected') failedItems.push(batch[j]);
+        });
+      }
+      pending = failedItems;
+    }
+    if (pending.length === 0) return;
+    throw new Error(`reorderTodos fallback: ${pending.length}/${items.length} row updates failed`);
   }
 
   throw lastError;
@@ -685,7 +733,7 @@ export async function addQuarterlyGoal(title: string, description: string = ''):
 
   const { data, error } = await supabase
     .from('quarterly_goals')
-    .insert({ title, description, subtasks: [], order: maxOrder + 1, created_at: Date.now(), user_id: userId })
+    .insert({ title, description, subtasks: [], order: maxOrder + 1, created_at: Date.now(), quarter: quarterKey(), user_id: userId })
     .select()
     .single();
   if (error) throw error;
@@ -697,6 +745,11 @@ export async function updateQuarterlyGoal(goal: Goal): Promise<void> {
     .from('quarterly_goals')
     .update({ title: goal.title, description: goal.description, subtasks: goal.subtasks, order: goal.order })
     .eq('id', goal.id);
+  if (error) throw error;
+}
+
+export async function setQuarterlyGoalQuarter(id: string, quarter: string): Promise<void> {
+  const { error } = await supabase.from('quarterly_goals').update({ quarter }).eq('id', id);
   if (error) throw error;
 }
 
@@ -1040,6 +1093,7 @@ export async function saveQuickNotesContent(content: string): Promise<void> {
 // User Settings - per user
 export interface UserSettings {
   goalSectionTitles?: Record<string, string>;
+  todoListPrefs?: { hidden: string[]; pinned: string[] };
   friendsSections?: { id: string; name: string; tier: number }[];
   appSettings?: {
     confettiEnabled?: boolean;

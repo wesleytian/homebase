@@ -91,7 +91,8 @@ create table if not exists public.quarterly_goals (
   description text default '',
   subtasks jsonb not null default '[]'::jsonb,  -- [{ id, text, completed }]
   "order" int not null default 0,
-  created_at bigint not null default (extract(epoch from now()) * 1000)::bigint
+  created_at bigint not null default (extract(epoch from now()) * 1000)::bigint,
+  quarter text                       -- e.g. '2026-Q1'; null falls back to created_at
 );
 
 create table if not exists public.journal_entries (

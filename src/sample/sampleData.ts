@@ -144,6 +144,7 @@ export function buildSampleTables(): Record<string, Row[]> {
   // ---- Goals ----
   const q = (title: string, description: string, subtasks: [string, boolean][], i: number): Row => ({
     id: `qg${i}`, title, description, order: i, created_at: created,
+    quarter: `${new Date().getFullYear()}-Q${Math.floor(new Date().getMonth() / 3) + 1}`,
     subtasks: subtasks.map(([text, completed], j) => ({ id: `qg${i}-s${j}`, text, completed })),
   });
   const quarterly_goals: Row[] = [

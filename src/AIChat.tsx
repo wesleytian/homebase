@@ -93,10 +93,10 @@ export function AIChat({
 Life Goals:
 ${lifeGoals.map(g => `- ${g.title}${g.description ? `: ${g.description}` : ''}`).join('\n') || '(none set)'}
 
-2026 Goals:
+${new Date().getFullYear()} Goals:
 ${yearlyGoals.map(g => `- ${g.title}${g.description ? `: ${g.description}` : ''}`).join('\n') || '(none set)'}
 
-Q1 2026 Goals:
+Q${Math.floor(new Date().getMonth() / 3) + 1} ${new Date().getFullYear()} Goals:
 ${quarterlyGoals.map(g => `- ${g.title}${g.description ? `: ${g.description}` : ''}`).join('\n') || '(none set)'}`;
 
     // Build routines context (X/Y = completed X times out of Y target for the week)

@@ -1,11 +1,11 @@
-import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from 'react';
 import { useAuth } from './AuthContext';
 import { LoginPage } from './LoginPage';
 import { IS_SAMPLE, SAMPLE_OPEN_REFLECTION } from './sample/sampleMode';
 import { trackEvent, trackFeatureUsed, trackSessionStart } from './analytics';
 import { useUndo } from './useUndo';
 import { ToastContainer, ToastItem } from './Toast';
-import { RoutineWithProgress, Todo, ToggleSection, Goal, GoalSubtask, JournalEntry, MonthlyReflection, ReadingNote, Friend, FriendTier, AppSettings, DEFAULT_SETTINGS, FriendSection, DEFAULT_SECTIONS, HealthItem, HealthSection } from './types';
+import { RoutineWithProgress, Todo, ToggleSection, Goal, GoalSubtask, JournalEntry, MonthlyReflection, ReadingNote, Friend, FriendTier, AppSettings, DEFAULT_SETTINGS, FriendSection, DEFAULT_SECTIONS, HealthItem, HealthSection, TodoListPrefs, quarterKey, goalQuarter, formatQuarter } from './types';
 import {
   getAllRoutines,
   addRoutine,
@@ -14,6 +14,8 @@ import {
   reorderRoutines,
   updateRoutineStreak,
   backfillStreaks,
+  isStreakAtRisk,
+  weeksBetween,
   getCompletionsForWeek,
   getCompletionsForDay,
   addCompletion,
@@ -45,6 +47,7 @@ import {
   updateQuarterlyGoal,
   deleteQuarterlyGoal,
   reorderQuarterlyGoals,
+  setQuarterlyGoalQuarter,
   getAllJournalEntries,
   getTodayJournalEntry,
   createOrUpdateJournalEntry,
@@ -143,7 +146,11 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
   const showError = useCallback((message: string, category?: string, err?: unknown) => {
     const id = ++toastIdRef.current;
     setToasts((prev) => [...prev, { id, message, type: 'error' as const }]);
-    const detail = err instanceof Error ? err.message : String(err ?? '');
+    const detail = err instanceof Error
+      ? err.message
+      : err && typeof err === 'object'
+        ? JSON.stringify(err)
+        : String(err ?? '');
     console.error(`[${category || 'error'}]`, detail || message);
     logError(category || 'unknown', message, detail);
   }, []);
@@ -233,13 +240,30 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
   const [friends, setFriends] = useState<Friend[]>(c ? c[10] as Friend[] : []);
   const [friendsSections, setFriendsSections] = useState<FriendSection[]>(DEFAULT_SECTIONS);
   const [cookieJarContent, setCookieJarContent] = useState<string>(c ? c[11] as string : '');
+  // undefined = account settings not fetched yet; null = fetched, nothing saved
+  const [todoListPrefs, setTodoListPrefs] = useState<TodoListPrefs | null | undefined>(
+    () => (c?.[12] as { todoListPrefs?: TodoListPrefs } | undefined)?.todoListPrefs,
+  );
   // Editable goal section titles (loaded from DB)
   const DEFAULT_GOAL_SECTION_TITLES = {
-    q1Goals: '2026 Q1 Goals',
-    yearlyGoals: '2026 Goals',
+    q1Goals: 'YYYY QN Goals',
+    yearlyGoals: 'YYYY Goals',
     _lifeGoals: 'Life Goals',
   };
-  const [goalSectionTitles, setGoalSectionTitles] = useState<Record<string, string>>(DEFAULT_GOAL_SECTION_TITLES);
+  const [rawGoalSectionTitles, setGoalSectionTitles] = useState<Record<string, string>>(DEFAULT_GOAL_SECTION_TITLES);
+  // Keep quarter/year in goal titles current: "2026 Q1 Goals" shows as
+  // "2026 Q4 Goals" in Q4 (and the year rolls over in January).
+  const goalSectionTitles = useMemo<Record<string, string>>(() => {
+    const now = new Date();
+    const year = String(now.getFullYear());
+    const quarter = `Q${Math.floor(now.getMonth() / 3) + 1}`;
+    const withYear = (t: string) => t.replace(/\b(?:20\d\d|YYYY)\b/, year);
+    return {
+      ...rawGoalSectionTitles,
+      q1Goals: withYear(rawGoalSectionTitles.q1Goals).replace(/\b(?:Q[1-4]|QN)\b/i, quarter),
+      yearlyGoals: withYear(rawGoalSectionTitles.yearlyGoals),
+    };
+  }, [rawGoalSectionTitles]);
   const [editingGoalSection, setEditingGoalSection] = useState<string | null>(null);
   const [editingGoalSectionValue, setEditingGoalSectionValue] = useState('');
   const [settings, setSettings] = useState<AppSettings>(() => {
@@ -324,6 +348,11 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     document.documentElement.setAttribute('data-font-size', settings.fontSize || 'medium');
   }, [settings.fontSize]);
 
+  // Streak badges are hidden via CSS so no props need threading through lists
+  useEffect(() => {
+    document.documentElement.toggleAttribute('data-hide-streaks', settings.showStreaks === false);
+  }, [settings.showStreaks]);
+
   // Lazy-load journal entries when navigating to journal page
   useEffect(() => {
     if (currentPage === 'journal' && !journalEntriesLoaded) {
@@ -391,7 +420,6 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     const todayStart = today.getTime();
 
     const currentWeekStart = getWeekStart();
-    const prevWeekStart = currentWeekStart - 7 * 24 * 60 * 60 * 1000;
 
     for (const c of completions) {
       completionCounts.set(c.routineId, (completionCounts.get(c.routineId) || 0) + 1);
@@ -404,7 +432,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
       const completionsToday = completionsTodayCounts.get(r.id) || 0;
       const completedToday = completionsToday > 0;
       const thisWeekCount = completionCounts.get(r.id) || 0;
-      const streakAtRisk = r.currentStreak > 0 && thisWeekCount < r.frequencyPerWeek && (r.streakGraceUsed || r.lastStreakWeek === prevWeekStart);
+      const streakAtRisk = isStreakAtRisk(r, thisWeekCount, currentWeekStart);
       return {
         ...r,
         completedThisWeek: completionCounts.get(r.id) || 0,
@@ -457,6 +485,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     if (userSettings.goalSectionTitles) {
       setGoalSectionTitles({ ...DEFAULT_GOAL_SECTION_TITLES, ...userSettings.goalSectionTitles });
     }
+    setTodoListPrefs(userSettings.todoListPrefs ?? null);
     if (userSettings.friendsSections) {
       setFriendsSections(userSettings.friendsSections);
     }
@@ -626,12 +655,11 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
       }
 
       const currentWeekStart = getWeekStart();
-      const prevWeekStart = currentWeekStart - 7 * 24 * 60 * 60 * 1000;
 
       const routinesWithProgress: RoutineWithProgress[] = allRoutines.map((r) => {
         const thisWeekCount = weekCompletionCounts.get(r.id) || 0;
         const completionsOnDay = dayCompletionCounts.get(r.id) || 0;
-        const streakAtRisk = dayOffset === 0 && r.currentStreak > 0 && thisWeekCount < r.frequencyPerWeek && (r.streakGraceUsed || r.lastStreakWeek === prevWeekStart);
+        const streakAtRisk = dayOffset === 0 && isStreakAtRisk(r, thisWeekCount, currentWeekStart);
         return {
           ...r,
           completedThisWeek: thisWeekCount,
@@ -683,7 +711,6 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     const newCompletedThisWeek = routine.completedThisWeek + 1;
     const target = routine.frequencyPerWeek;
     const currentWeekStart = getWeekStart();
-    const prevWeekStart = currentWeekStart - 7 * 24 * 60 * 60 * 1000;
     // Calculate which week the viewed day falls into
     const targetDayStart = getDayStartForOffset(routineDayOffset);
     const targetWeekStart = getWeekStart(new Date(targetDayStart));
@@ -698,13 +725,14 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
 
     // Only update streaks for current week
     if (isCurrentWeek && newCompletedThisWeek === target && routine.completedThisWeek < target) {
-      if (routine.lastStreakWeek === currentWeekStart) {
+      const gap = routine.lastStreakWeek === null ? null : weeksBetween(routine.lastStreakWeek, currentWeekStart);
+      if (gap === 0) {
         // Already counted this week
-      } else if (routine.lastStreakWeek === prevWeekStart || (routine.streakGraceUsed && routine.currentStreak > 0)) {
-        // Consecutive week or recovering from grace
+      } else if (gap === 1 && routine.currentStreak > 0) {
+        // Consecutive week
         newStreak = routine.currentStreak + 1;
         newGraceUsed = false;
-      } else if (routine.lastStreakWeek === prevWeekStart - 7 * 24 * 60 * 60 * 1000 && routine.currentStreak > 0 && !routine.streakGraceUsed) {
+      } else if (gap === 2 && routine.currentStreak > 0 && !routine.streakGraceUsed) {
         // Missed one week (grace period) - streak continues
         newStreak = routine.currentStreak + 1;
         newGraceUsed = true;
@@ -873,17 +901,11 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     // Update locally instead of calling loadData(): editing name/metadata/frequency
     // doesn't touch completions, and loadData() recomputes progress from today's
     // perspective — which wipes the viewed-day state when navigating past days.
-    const currentWeekStart = getWeekStart();
-    const prevWeekStart = currentWeekStart - 7 * 24 * 60 * 60 * 1000;
     setRoutines((prev) =>
       prev.map((r) => {
         if (r.id !== id) return r;
         const merged = { ...r, ...updates };
-        const streakAtRisk =
-          routineDayOffset === 0 &&
-          merged.currentStreak > 0 &&
-          merged.completedThisWeek < merged.frequencyPerWeek &&
-          (merged.streakGraceUsed || merged.lastStreakWeek === prevWeekStart);
+        const streakAtRisk = routineDayOffset === 0 && isStreakAtRisk(merged, merged.completedThisWeek);
         return { ...merged, streakAtRisk };
       })
     );
@@ -1345,6 +1367,11 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
   // Map temp section IDs to promises that resolve with the real DB ID
   const sectionIdResolvers = useRef<Map<string, Promise<string>>>(new Map());
 
+  // A just-added list has a temp id until its insert returns. Saves against it
+  // must wait for the real id, or the database rejects them.
+  const resolveSectionId = async (id: string): Promise<string> =>
+    id.startsWith('temp-') ? (await sectionIdResolvers.current.get(id)) ?? id : id;
+
   const handleAddSection = async (name: string, parentId?: string | null) => {
     trackEvent('action', { action: 'section_created', name }); trackFeatureUsed('todos');
 
@@ -1385,20 +1412,21 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
 
     // Sync to DB in background and update with real ID
     const sectionPromise = addSection(name, parentId).then(realSection => {
-      setSections(prev => prev.map(s => s.id === tempId ? realSection : s));
-      // Flush any pending todo moves that were waiting for this section's real ID
-      const pendingTodoIds = pendingSectionResolves.current.get(tempId);
-      if (pendingTodoIds && pendingTodoIds.length > 0) {
-        pendingSectionResolves.current.delete(tempId);
-        setTodos(prev => prev.map(t =>
-          pendingTodoIds.includes(t.id) && t.sectionId === tempId
-            ? { ...t, sectionId: realSection.id }
-            : t
-        ));
-        for (const todoId of pendingTodoIds) {
-          updateTodoSection(todoId, realSection.id).catch(onTodoError);
+      // Keep a rename or collapse made while the insert was in flight
+      setSections(prev => prev.map(s => s.id === tempId ? { ...realSection, name: s.name, collapsed: s.collapsed } : s));
+      // Re-point every todo that landed on the temp id while the insert was in
+      // flight (drag/drop, "→ today", ...) and save it. Otherwise those todos
+      // reference a section id that no longer exists and vanish from the UI.
+      pendingSectionResolves.current.delete(tempId);
+      setTodos(prev => {
+        const moved = prev.filter(t => t.sectionId === tempId);
+        for (const t of moved) {
+          updateTodoSection(t.id, realSection.id).catch(onTodoError);
         }
-      }
+        return moved.length === 0
+          ? prev
+          : prev.map(t => t.sectionId === tempId ? { ...t, sectionId: realSection.id } : t);
+      });
       return realSection.id;
     }).catch(err => {
       // Remove optimistic section on error
@@ -1456,7 +1484,9 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     // Update state immediately (optimistic)
     setSections((prev) => prev.map((s) => (s.id === id ? updatedSection : s)));
     // Sync to DB in background
-    updateSection(updatedSection).catch(onSectionError);
+    resolveSectionId(id)
+      .then((realId) => updateSection({ ...updatedSection, id: realId }))
+      .catch(onSectionError);
   };
 
   const handleDeleteSection = async (id: string) => {
@@ -1469,7 +1499,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     setTodos(prev => prev.map(t => t.sectionId === id ? { ...t, sectionId: null } : t));
 
     // Sync to DB in background
-    deleteSection(id).catch(err => {
+    resolveSectionId(id).then(deleteSection).catch(err => {
       // Restore on error
       if (sectionToDelete) {
         setSections(prev => [...prev, sectionToDelete]);
@@ -1486,7 +1516,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     const section = sections.find((s) => s.id === id);
     if (section) {
       await withSaveStatus(async () => {
-        await updateSection({ ...section, name });
+        await updateSection({ ...section, id: await resolveSectionId(id), name });
         await loadData();
       });
     }
@@ -1496,7 +1526,9 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     // Update order property on each section to match new position
     const sectionsWithUpdatedOrder = reorderedSections.map((s, i) => ({ ...s, order: i }));
     setSections(sectionsWithUpdatedOrder);
-    await withSaveStatus(() => reorderSections(sectionsWithUpdatedOrder));
+    await withSaveStatus(async () => reorderSections(
+      await Promise.all(sectionsWithUpdatedOrder.map(async (s) => ({ ...s, id: await resolveSectionId(s.id) })))
+    ));
   };
 
   const handleMoveToToday = (sourceSectionId: string) => {
@@ -1595,8 +1627,9 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
       )
     );
 
-    // Sync to DB in background (only if section already exists - temp sections sync after resolve)
-    if (existingSection) {
+    // Sync to DB in background. A section still saving (temp id) re-points and
+    // saves these todos itself once it gets its real id (see handleAddSection).
+    if (existingSection && !existingSection.id.startsWith('temp-')) {
       const todosToSync = sectionTodos
         .filter((t) => idsToMove.has(t.id))
         .map((t) => ({ ...t, sectionId: todaySectionId }));
@@ -1668,9 +1701,31 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
   };
 
   const handleReorderQuarterlyGoals = async (reorderedGoals: Goal[]) => {
-    setQuarterlyGoals(reorderedGoals);
+    // GoalList only sees this quarter's goals; keep past-quarter goals in state
+    const shownIds = new Set(reorderedGoals.map((g) => g.id));
+    setQuarterlyGoals((prev) => [...reorderedGoals, ...prev.filter((g) => !shownIds.has(g.id))]);
     await reorderQuarterlyGoals(reorderedGoals);
   };
+
+  const handleCarryOverQuarterlyGoal = (id: string) => {
+    const quarter = quarterKey();
+    setQuarterlyGoals((prev) => prev.map((g) => (g.id === id ? { ...g, quarter } : g)));
+    setQuarterlyGoalQuarter(id, quarter).catch(onGoalError);
+  };
+
+  // Only the current quarter's goals are editable; older ones live under "Past quarters"
+  const currentQuarter = quarterKey();
+  const currentQuarterGoals = quarterlyGoals.filter((g) => goalQuarter(g) === currentQuarter);
+  const pastQuarterGroups = (() => {
+    const groups = new Map<string, Goal[]>();
+    for (const g of quarterlyGoals) {
+      const q = goalQuarter(g);
+      if (q === currentQuarter) continue;
+      groups.set(q, [...(groups.get(q) || []), g]);
+    }
+    return [...groups.entries()].sort((a, b) => b[0].localeCompare(a[0]));
+  })();
+  const [showPastQuarters, setShowPastQuarters] = useState(false);
 
   // Journal handlers
   const handleSaveJournalEntry = async (entry: Partial<JournalEntry> & { date: string }) => {
@@ -1789,6 +1844,16 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
   const handleSettingsChange = (newSettings: AppSettings) => {
     setSettings(newSettings);
     localStorage.setItem('appSettings', JSON.stringify(newSettings));
+  };
+
+  const handleTodoListPrefsChange = async (prefs: TodoListPrefs) => {
+    setTodoListPrefs(prefs);
+    try {
+      const currentSettings = await getUserSettings();
+      await saveUserSettings({ ...currentSettings, todoListPrefs: prefs });
+    } catch (err) {
+      onSectionError(err);
+    }
   };
 
   // Goal section title handlers
@@ -2045,6 +2110,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
       {!collapsedSections.todos && (
         <TodoList
           todos={todos} sections={sections} confettiEnabled={settings.confettiEnabled}
+          listPrefs={todoListPrefs} onListPrefsChange={handleTodoListPrefsChange}
           onToggleTodo={handleToggleTodo} onDeleteTodo={handleDeleteTodo} onEditTodo={handleEditTodo}
           onIndentTodo={handleIndentTodo} onAddTodo={handleAddTodo} onAddTodoAfter={handleAddTodoAfter}
           onAddTodoBefore={handleAddTodoBefore} onMoveTodo={handleMoveTodo} onReorderTodos={handleReorderTodos}
@@ -2072,6 +2138,41 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
     </section>
   );
 
+  const quarterlyGoalsBody = (
+    <>
+      <GoalList goals={currentQuarterGoals} onDelete={handleDeleteQuarterlyGoal} onEdit={handleEditQuarterlyGoal}
+        onReorder={handleReorderQuarterlyGoals} onAdd={handleAddQuarterlyGoal} confettiEnabled={settings.confettiEnabled} />
+      {pastQuarterGroups.length > 0 && (
+        <div className="past-quarters">
+          <button className="past-quarters-toggle" onClick={() => setShowPastQuarters((v) => !v)}>
+            <span className={`collapse-arrow ${showPastQuarters ? 'open' : ''}`}>▶</span>
+            Past quarters ({pastQuarterGroups.reduce((n, [, goals]) => n + goals.length, 0)})
+          </button>
+          {showPastQuarters && pastQuarterGroups.map(([quarter, goals]) => (
+            <div key={quarter} className="past-quarter-group">
+              <div className="past-quarter-label">{formatQuarter(quarter)}</div>
+              {goals.map((g) => {
+                const done = g.subtasks.filter((st) => st.completed).length;
+                return (
+                  <div key={g.id} className="past-quarter-goal">
+                    <span className="past-quarter-goal-title">{g.title}</span>
+                    {g.subtasks.length > 0 && (
+                      <span className="past-quarter-goal-progress">{done}/{g.subtasks.length}</span>
+                    )}
+                    <button className="past-quarter-carry" onClick={() => handleCarryOverQuarterlyGoal(g.id)}
+                      data-tooltip={`Move to ${formatQuarter(currentQuarter)}`}>
+                      Carry over
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+
   const q1GoalsSection = (
     <section className="app-section collapsible-section">
       <h2 className="collapsible-header" onClick={() => toggleSectionCollapsed('q1Goals')}>
@@ -2086,10 +2187,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
           </span>
         )}
       </h2>
-      {!collapsedSections.q1Goals && (
-        <GoalList goals={quarterlyGoals} onDelete={handleDeleteQuarterlyGoal} onEdit={handleEditQuarterlyGoal}
-          onReorder={handleReorderQuarterlyGoals} onAdd={handleAddQuarterlyGoal} confettiEnabled={settings.confettiEnabled} />
-      )}
+      {!collapsedSections.q1Goals && quarterlyGoalsBody}
     </section>
   );
 
@@ -2172,13 +2270,13 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
       : new Date(now.getFullYear(), now.getMonth(), 1);
     const reflectMonthStr = `${reflectMonth.getFullYear()}-${String(reflectMonth.getMonth() + 1).padStart(2, '0')}`;
     const existing = monthlyReflections.find((r) => r.month === reflectMonthStr);
-    const isComplete = existing
+    const isComplete = Boolean(existing
       && existing.overallLife && existing.challenges && existing.lookingForward
       && existing.ratingOverall && existing.ratingHealth && existing.ratingCareer
       && existing.ratingFinances && existing.ratingFriends && existing.ratingFamily
       && existing.ratingRomance && existing.ratingFun && existing.ratingGrowth
       && existing.ratingMentalHealth
-      && existing.ratingEnvironment && existing.ratingProductivity;
+      && existing.ratingEnvironment && existing.ratingProductivity);
     const monthName = reflectMonth.toLocaleDateString('en-US', { month: 'long' });
     // Scope the dismissal to the window it was dismissed in, so dismissing the
     // end-of-month heads-up doesn't also suppress the start-of-next-month final
@@ -2285,6 +2383,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
               {monthlyReflectionBanner}
               <TodoList
                 todos={todos} sections={sections} confettiEnabled={settings.confettiEnabled}
+                listPrefs={todoListPrefs} onListPrefsChange={handleTodoListPrefsChange}
                 onToggleTodo={handleToggleTodo} onDeleteTodo={handleDeleteTodo} onEditTodo={handleEditTodo}
                 onIndentTodo={handleIndentTodo} onAddTodo={handleAddTodo} onAddTodoAfter={handleAddTodoAfter}
                 onAddTodoBefore={handleAddTodoBefore} onMoveTodo={handleMoveTodo} onReorderTodos={handleReorderTodos}
@@ -2306,8 +2405,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
           )}
           {mobileTab === 'goals' && (
             <>
-              <GoalList goals={quarterlyGoals} onDelete={handleDeleteQuarterlyGoal} onEdit={handleEditQuarterlyGoal}
-                onReorder={handleReorderQuarterlyGoals} onAdd={handleAddQuarterlyGoal} confettiEnabled={settings.confettiEnabled} />
+              {quarterlyGoalsBody}
               {yearlyGoalsSection}
             </>
           )}
