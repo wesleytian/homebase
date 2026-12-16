@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from 'react';
 import { useAuth } from './AuthContext';
-import { LoginPage } from './LoginPage';
+import { LoginPage, Privacy as PrivacyDoc, Terms as TermsDoc, Feedback } from './LoginPage';
 import { IS_SAMPLE, SAMPLE_OPEN_REFLECTION } from './sample/sampleMode';
 import { trackEvent, trackFeatureUsed, trackSessionStart } from './analytics';
 import { useUndo } from './useUndo';
@@ -2038,10 +2038,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
       <div className="app">
         <div className="policy-page">
           <button className="policy-back-btn" onClick={() => setCurrentPage('dashboard')}>← Back</button>
-          <h1>Privacy Policy</h1>
-          <p className="policy-updated">Last updated: February 2, 2026</p>
-
-          <p>When you sign in with Google, we collect your name, email, and profile picture. We store all content you create in the app (todos, journal entries, goals, etc.) in a database. We use local storage to keep you signed in and cache data for faster loading. By using this app, you accept this policy.</p>
+          <PrivacyDoc />
         </div>
       </div>
     );
@@ -2052,10 +2049,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
       <div className="app">
         <div className="policy-page">
           <button className="policy-back-btn" onClick={() => setCurrentPage('dashboard')}>← Back</button>
-          <h1>Terms of Service</h1>
-          <p className="policy-updated">Last updated: February 2, 2026</p>
-
-          <p>By using Homebase, you agree to these terms. The app is provided "as is" with no warranties. We're not liable for any data loss. We may terminate accounts or update these terms at any time.</p>
+          <TermsDoc />
         </div>
       </div>
     );
@@ -2537,6 +2531,7 @@ function AppContent({ onSignOut }: { onSignOut: () => Promise<void> }) {
       </main>
 
       {modals}
+      {!IS_SAMPLE && <Feedback signedIn />}
 
       <footer className="app-footer">
         Made with ❤️ in San Francisco
